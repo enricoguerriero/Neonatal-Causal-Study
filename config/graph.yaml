@@ -1,0 +1,98 @@
+# The elicited causal graph (spec §3), encoded for the ID algorithm.
+#
+# Elicited jointly with a domain-expert researcher in newborn resuscitation, in
+# a document prepared BEFORE the analysis. It is a substantive prior, not a
+# modelling convenience.
+#
+# This file is a reconstruction from spec §3's prose and delay tables — the
+# expert's original diagram is not machine-readable here. Correct this file
+# rather than the code if the encoding is wrong.
+#
+# The graph is collapsed to two decision-relevant time slices, which is what the
+# landmark design needs: everything at the decision moment (slice 0) and the
+# outcome (slice 1). The delays in spec §3 fix which slice each edge lands in;
+# they do not add nodes, because the estimand contrasts a single decision.
+
+nodes:
+  HR_0:  {observed: true,  desc: "heart rate at the decision second"}
+  BB_0:  {observed: false, desc: "spontaneous breathing at the decision second (3-state, never recorded)"}
+  V_0:   {observed: true,  desc: "bag-mask positive-pressure ventilation active"}
+  Su_0:  {observed: true,  desc: "suction active"}
+  St_0:  {observed: true,  desc: "stimulation or drying active"}
+  BB_1:  {observed: false, desc: "spontaneous breathing after the assumed delays"}
+  HR_1:  {observed: true,  desc: "heart rate at the outcome time (the landmark horizon)"}
+
+directed_edges:
+  # Reverse causality at the decision moment — confounding by indication in its
+  # sharpest form. The clinician sees the heart rate and acts on it.
+  - [HR_0, V_0]
+  - [HR_0, Su_0]
+  - [HR_0, St_0]
+
+  # BB drives the clinical decision. Unobserved by construction.
+  - [BB_0, V_0]
+  - [BB_0, Su_0]
+  - [BB_0, St_0]
+
+  # BB -> HR, 15 s, assumed unidirectional (no HR -> BB edge).
+  - [BB_0, HR_1]
+  - [BB_1, HR_1]
+
+  # Breathing persists between the slices.
+  - [BB_0, BB_1]
+
+  # HR autoregression, 1 s — the channel through which regression to the mean
+  # operates.
+  - [HR_0, HR_1]
+
+  # Mechanism asymmetry (spec §3). Ventilation and suction act directly on BOTH
+  # breathing and heart rate; stimulation acts on heart rate ONLY through
+  # breathing, so St_0 has no direct edge to HR_1.
+  - [V_0, HR_1]      # 5 s (poor ventilation, HR drops) and 15 s (direct)
+  - [Su_0, HR_1]     # 5 s short-term drop, >20 s later increase
+  - [V_0, BB_1]      # 30 s, delayed effect via improved breathing
+  - [Su_0, BB_1]
+  - [St_0, BB_1]     # ~20 s — stimulation's only route to heart rate
+
+# Explicit unobserved common causes beyond the latent nodes above. None elicited.
+bidirected_edges: []
+
+# The queries to run. `treatment` is intervened on; `outcome` is the target.
+queries:
+  - {name: "primary: P(HR_1 | do(V_0))", treatment: [V_0], outcome: [HR_1]}
+  - {name: "P(HR_1 | do(St_0))", treatment: [St_0], outcome: [HR_1]}
+  - {name: "P(HR_1 | do(Su_0))", treatment: [Su_0], outcome: [HR_1]}
+  - {name: "joint: P(HR_1 | do(V_0, St_0, Su_0))", treatment: [V_0, St_0, Su_0], outcome: [HR_1]}
+  - {name: "with HR fixed: P(HR_1 | do(V_0, HR_0))", treatment: [V_0, HR_0], outcome: [HR_1]}
+  - {name: "all decision nodes: P(HR_1 | do(V_0, St_0, Su_0, HR_0))",
+     treatment: [V_0, St_0, Su_0, HR_0], outcome: [HR_1]}
+  - {name: "effect on a decision node: P(V_0 | do(HR_0))", treatment: [HR_0], outcome: [V_0]}
+
+# --- transportability: where the source and target populations may differ ---
+#
+# An S-node S_V -> V declares that the mechanism generating V is NOT assumed
+# shared between source and target. S-nodes are not measurable variables and
+# cannot be intervened on; they mark disagreements.
+#
+# Source = 2024 episodes, target = 2023 + 2025. The scenarios below are the
+# placements the observed shift actually licenses, plus the worst case:
+#
+#   observed in the decision-second risk set (2024 vs 2023/2025)
+#     mean hr_pre_mean   69.2  vs  84.8 / 80.9   -> severity shift  -> S -> HR_0
+#     P(A=1 | decision)  0.031 vs  0.049 / 0.054 -> practice shift  -> S -> V_0
+#     recovery rate      0.46  vs  0.78 / 0.79   -> could be either
+#
+# The last of those is the crux: a recovery-rate gap is what a severity shift
+# produces *and* what an outcome-mechanism shift produces. Only the first is
+# transportable, so distinguishing them is an empirical question, not a
+# graphical one.
+transport:
+  source: "2024"
+  target: "2023+2025"
+  scenarios:
+    - {name: "severity shift only", s_nodes: [HR_0]}
+    - {name: "practice shift only", s_nodes: [V_0]}
+    - {name: "severity + practice", s_nodes: [HR_0, V_0]}
+    - {name: "all decision mechanisms", s_nodes: [HR_0, V_0, St_0, Su_0]}
+    - {name: "outcome mechanism differs", s_nodes: [HR_1]}
+    - {name: "outcome + severity", s_nodes: [HR_0, HR_1]}

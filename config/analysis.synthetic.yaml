@@ -1,0 +1,179 @@
+# SYNTHETIC-DATA PROFILE.
+# Select with: ANALYSIS_CONFIG=config/analysis.synthetic.yaml
+# Identical to analysis.yaml except for the data directory and the
+# expected-scale block. Running the pipeline on generated episodes will
+# NOT reproduce the reported numbers; see README.
+
+# Neonatal Resuscitation — Causal Analysis Pipeline
+# Single source of truth for every threshold, lag, bin edge, seed and rule.
+# Design principle 1 (spec §5): if a number appears in a .py file, it is a bug.
+
+seed: 20260814
+
+# --- data ---
+data:
+  episode_dir: data/synthetic
+  file_glob: "*.xlsx"
+  # Column names as they appear in the source workbooks.
+  col_time: time
+  col_hr: heart_rate
+  col_sq: signal_quality
+  activity_columns:
+    ventilation:
+      - BMV-PPV
+    stimulation:
+      - Stimulation of Torso
+      - Stimulation Extremities
+      - Drying
+      - Stimulation or Drying
+    suction:
+      - Suction with a Tube
+      - Suction with Penguin
+      - Suction with Bulb
+
+# --- preprocessing ---
+# Missing HR is encoded as heart_rate == 0 together with signal_quality < 0;
+# it is NOT blank. A naive reader would treat HR == 0 as catastrophic
+# bradycardia, so the validity mask below is load-bearing.
+preprocessing:
+  hr_missing_sentinel: 0
+  valid_sq_min: 0              # valid(t) = HR > hr_missing_sentinel AND sq >= valid_sq_min
+  # Position 0 is the first valid second: leading/trailing no-contact padding is
+  # dropped, interior invalid seconds are kept and flagged. All later indexing
+  # is positional, so `pos` == seconds from window start.
+  window_origin: first_valid_second
+  baseline_hr_stat: median      # over the first `baseline_n_valid` valid readings
+  baseline_n_valid: 5
+
+# --- design ---
+landmark_s: 30
+horizon_s: 60
+recovery_threshold: 100
+hr_bands: [60, 100, 160]
+
+# Open design question (spec §2). The pre-specified tiebreak was "keep
+# baseline_bradycardic if the count of episodes non-bradycardic at baseline but
+# bradycardic at L is single digits". The count is 13, so the rule did not fire.
+# Decision, taken before any estimator existed: keep baseline_bradycardic as
+# primary because it matches the §2 target-trial eligibility row verbatim and
+# keeps every adjustment covariate strictly pre-treatment; report
+# landmark_bradycardic as a pre-registered sensitivity analysis.
+eligibility: baseline_bradycardic          # | landmark_bradycardic
+eligibility_sensitivity: landmark_bradycardic
+at_risk_at_L: not_recovered_by_L           # | hr_below_threshold_at_L
+treatment_def: active_before_L             # | onset_before_L
+outcome_type: recovery_60s                 # | time_in_range (secondary)
+min_window_s: 30                           # window must exceed the landmark
+
+adjustment_set:
+  - hr_baseline
+  - hr_pre_min
+  - hr_pre_mean
+  - sq_baseline
+  - onset_delay
+  - stim_pre
+  - suction_pre
+
+# --- estimation ---
+nuisance_primary: logistic
+nuisance_sensitivity: gbm
+propensity_clip: 0.10
+crossfit_folds: 5
+crossfit_split_unit: episode          # never split within an episode
+bootstrap_draws: 2000
+cluster_unit: episode_id
+
+# --- estimation: cross-fitting stability ---
+# Varying the master seed redraws the cross-fitting folds, and at n=46 that
+# moves AIPW/TMLE by more than their own point estimates (Block 3). Averaging
+# over a fixed set of seeds stops any single fold draw from setting the answer.
+# G-computation and IPW have no stochastic component and are unaffected.
+seed_average:
+  enabled: true
+  n_seeds: 5
+  statistic: median
+
+# --- falsification ---
+negative_control_lags: [-60, -45, -30, -20, -10, -5, -1]
+nc_exposure_future_s: 60
+nc_exposure_shift_s: -120
+sham_replicates: 200
+sham_nominal_alpha: 0.05
+
+# Tests 1-5 need a decision-second risk set: the point-treatment landmark
+# cohort cannot host a negative-control *outcome*, because eligibility requires
+# "not recovered by L", which forces every pre-landmark recovery indicator to
+# zero. The second-level design restores a non-degenerate pre-decision outcome
+# and, unlike the landmark cohort, is genuinely nested within episodes — so the
+# episode-clustering the spec insists on becomes load-bearing here.
+decision_seconds:
+  at_risk_hr_max: 100          # bradycardic, i.e. still at risk
+  require_vent_inactive: true  # a decision to start can only occur when not running
+  covariate_window_s: 30       # W measured on (t - this, t]
+  min_wait_s: 5                # controls must stay unventilated this long: "start now vs wait"
+  outcome_window_s: 60         # Y measured on (t, t + this]
+  positive_control_lag_s: 10   # HR fall measured over (t - this, t]
+  positive_control_drop_bpm: 5 # "already falling" threshold (original, pre-specified)
+  sham_hr_bin_bpm: 10          # sham onsets matched to real onsets within this HR bin
+  matched_audit_hr_tol_bpm: 3  # test 7 matches on HR state within this tolerance
+
+# --- positive control: POST-HOC AMENDMENT, declared as such ---
+# The originally pre-specified positive control (exposure = "HR fell by at least
+# 5 bpm over the preceding 10 s") did not fire: adjusted psi +0.018, p=0.58,
+# against a crude contrast of +0.137. Gate 4 failed on it.
+#
+# Diagnosis: the exposure is not near-orthogonal to the adjustment set. The
+# adjustment set contains three heart-rate summaries, and any indicator built
+# from a 10 s heart-rate change is largely a function of them — R^2 of the
+# exposure on W is 0.39. Adjusting for W therefore removes the very variation
+# the control needs. That is a positivity failure of the control, not evidence
+# that the estimator is insensitive.
+#
+# Amendment criterion, applied mechanically: a positive-control exposure must
+# satisfy R^2(A | W) <= max_exposure_r2_on_W. Applied to the whole family of
+# HR-fall thresholds it selects NOTHING — R^2 stays between 0.32 and 0.39 at
+# every threshold from 5 to 25 bpm, and the only threshold that reaches
+# significance (10 bpm) has the highest R^2 of all. Choosing it would be
+# threshold-shopping. The criterion rejects the family, so the control must
+# change in kind rather than in degree.
+#
+# The amended control injects a known effect into the real data: real
+# covariates, real treatment assignment (so overlap and positivity are exactly
+# those of the forward analysis), and a simulated outcome carrying a
+# pre-declared risk difference. The truth is then non-zero by construction, and
+# the detection rate across a grid of effect sizes is an empirical power curve
+# rather than a single pass/fail.
+positive_control:
+  max_exposure_r2_on_W: 0.05
+  candidate_drops_bpm: [5, 10, 15, 20, 25]
+  synthetic_effect_grid: [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.40]
+  synthetic_replicates: 50
+  # The estimator must detect an injected effect at or above its own minimum
+  # detectable effect. Failing below the MDE is the design being underpowered,
+  # which is a finding, not a defect.
+  required_detection_rate: 0.80
+
+# --- pre-specified interpretation thresholds ---
+# FIXED IN BLOCK 1, BEFORE BLOCK 4 EXISTS. Setting them afterwards would
+# convert a falsification battery into a rationalisation.
+thresholds:
+  sham_calibration_band: [0.02, 0.10]   # acceptable empirical rejection rate
+  floor_exceedance_ratio: 2.0           # forward estimate must exceed floor by this
+  sustained_min_seconds: 5              # for any lag-curve work
+
+# --- expected scale ---
+# Deliberately absent. The clinical recordings have a known scale (139
+# episodes, 123,630 valid seconds, 74 bradycardic at baseline, ...) and Gate 1
+# checks the panel builder against it, so that a material discrepancy is caught
+# as a construction bug. Synthetic episodes have no such reference, so the gate
+# is skipped rather than failed -- there is nothing for a discrepancy to be a
+# discrepancy from.
+
+# --- provenance ---
+paths:
+  outputs: outputs
+  tables: outputs/tables
+  figures: outputs/figures
+  logs: outputs/logs
+  panel_cache: outputs/panel.parquet
+  cohort_cache: outputs/cohort.parquet
